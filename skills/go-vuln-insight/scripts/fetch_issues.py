@@ -10,6 +10,7 @@
     - 搜索带有安全相关标签的Issue
     - 提取Issue中的CVE编号
     - 获取关联的Pull Request信息
+    - 支持按时间范围过滤（--since / --frequency）防止重复采集
     - 输出JSON格式的漏洞数据
 """
 
@@ -22,6 +23,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 
@@ -32,6 +34,52 @@ PR_REF_PATTERN = re.compile(
     r'https?://github\.com/[^/]+/[^/]+/pull/(\d+))',
     re.IGNORECASE
 )
+
+
+def parse_since(since_str: Optional[str], frequency: Optional[str]) -> Optional[str]:
+    """将 --since 或 --frequency 转换为 ISO 8601 时间戳字符串（UTC）。
+
+    优先使用 --since；若未提供则根据 --frequency 自动推算：
+      daily   → 过去 1 天
+      weekly  → 过去 7 天
+      monthly → 过去 30 天
+
+    返回值示例："2024-01-01T00:00:00Z"，或 None（不限制时间）。
+    """
+    if since_str:
+        since_str = since_str.strip()
+        # 补全为完整 ISO 8601（允许用户只填日期）
+        if "T" not in since_str:
+            since_str = since_str + "T00:00:00Z"
+        elif not since_str.endswith("Z") and "+" not in since_str[-6:]:
+            since_str = since_str + "Z"
+        return since_str
+
+    if frequency:
+        freq = frequency.lower()
+        delta_map = {
+            "daily":   timedelta(days=1),
+            "weekly":  timedelta(days=7),
+            "monthly": timedelta(days=30),
+        }
+        delta = delta_map.get(freq)
+        if delta is None:
+            print(f"警告：未知的频率值 '{frequency}'，忽略时间过滤", file=sys.stderr)
+            return None
+        cutoff = datetime.now(tz=timezone.utc) - delta
+        return cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return None
+
+
+def is_after_since(issue: dict, since: Optional[str]) -> bool:
+    """判断 issue 的创建时间是否在 since 之后（含边界）。"""
+    if not since:
+        return True
+    created = issue.get("created_at") or issue.get("createdAt", "")
+    if not created:
+        return True
+    return created >= since
 
 
 def gh_cli_available() -> bool:
@@ -123,8 +171,13 @@ def _gh_api_get(endpoint: str, params: dict | None = None) -> list | dict:
 
 
 def fetch_issues_gh_cli(owner: str, repo: str, labels: list[str],
-                        state: str, limit: int) -> list[dict]:
-    """使用gh CLI REST API采集Issue。"""
+                        state: str, limit: int,
+                        since: Optional[str] = None) -> list[dict]:
+    """使用gh CLI REST API采集Issue。
+
+    since: ISO 8601 字符串，仅采集该时间点之后创建的Issue。
+           None 表示不限制时间（全量采集）。
+    """
     issues = []
 
     for label in (labels if labels else []):
@@ -132,17 +185,21 @@ def fetch_issues_gh_cli(owner: str, repo: str, labels: list[str],
             continue
         page = 1
         while len(issues) < limit and page <= 5:
-            data = _gh_api_get(
-                f"/repos/{owner}/{repo}/issues",
-                {"state": state, "per_page": "100", "page": str(page),
-                 "labels": label}
-            )
+            params = {"state": state, "per_page": "100", "page": str(page),
+                      "labels": label, "sort": "created", "direction": "desc"}
+            if since:
+                params["since"] = since
+            data = _gh_api_get(f"/repos/{owner}/{repo}/issues", params)
             if not isinstance(data, list) or not data:
                 break
+            added = 0
             for item in data:
-                if "pull_request" not in item:
+                if "pull_request" not in item and is_after_since(item, since):
                     issues.append(item)
-            if len(data) < 100:
+                    added += 1
+            # GitHub /issues?since= 仍按 updated_at 过滤，但我们按 created_at 截断。
+            # 当整页数据都早于 since 时提前退出。
+            if len(data) < 100 or added == 0:
                 break
             page += 1
 
@@ -153,26 +210,32 @@ def fetch_issues_gh_cli(owner: str, repo: str, labels: list[str],
         "[Bugs]", "compliance", "over-authoriz", "unauthenticated",
     ]
     for kw in security_keywords:
+        # 在搜索查询中附加 created 过滤，减少 API 返回量
         q = f"repo:{owner}/{repo} is:issue {kw}"
+        if since:
+            date_part = since[:10]  # 取 YYYY-MM-DD
+            q += f" created:>={date_part}"
         data = _gh_api_get("/search/issues", {"q": q, "per_page": "100"})
         items = data.get("items", []) if isinstance(data, dict) else []
         for item in items:
-            if "pull_request" not in item:
+            if "pull_request" not in item and is_after_since(item, since):
                 issues.append(item)
 
     page = 1
     while page <= 10:
-        data = _gh_api_get(
-            f"/repos/{owner}/{repo}/issues",
-            {"state": state, "per_page": "100", "page": str(page),
-             "sort": "created", "direction": "desc"}
-        )
+        params = {"state": state, "per_page": "100", "page": str(page),
+                  "sort": "created", "direction": "desc"}
+        if since:
+            params["since"] = since
+        data = _gh_api_get(f"/repos/{owner}/{repo}/issues", params)
         if not isinstance(data, list) or not data:
             break
+        added = 0
         for item in data:
-            if "pull_request" not in item:
+            if "pull_request" not in item and is_after_since(item, since):
                 issues.append(item)
-        if len(data) < 100:
+                added += 1
+        if len(data) < 100 or added == 0:
             break
         page += 1
 
@@ -191,8 +254,13 @@ def fetch_issues_gh_cli(owner: str, repo: str, labels: list[str],
 
 def fetch_issues_api(owner: str, repo: str, labels: list[str],
                      state: str, limit: int,
-                     token: Optional[str] = None) -> list[dict]:
-    """使用REST API采集Issue。"""
+                     token: Optional[str] = None,
+                     since: Optional[str] = None) -> list[dict]:
+    """使用REST API采集Issue。
+
+    since: ISO 8601 字符串，仅采集该时间点之后创建的Issue。
+           None 表示不限制时间（全量采集）。
+    """
     issues = []
 
     for label in (labels if labels else [""]):
@@ -200,20 +268,24 @@ def fetch_issues_api(owner: str, repo: str, labels: list[str],
         while len(issues) < limit:
             url = (f"{API_BASE}/repos/{owner}/{repo}/issues"
                    f"?state={state}&per_page={min(100, limit - len(issues))}"
-                   f"&page={page}")
+                   f"&page={page}&sort=created&direction=desc")
             if label:
                 url += f"&labels={label}"
+            if since:
+                url += f"&since={since}"
 
             batch = api_request(url, token)
             if not batch:
                 break
 
+            added = 0
             for item in batch:
-                if "pull_request" not in item:
+                if "pull_request" not in item and is_after_since(item, since):
                     issues.append(item)
+                    added += 1
 
             page += 1
-            if len(batch) < 100:
+            if len(batch) < 100 or added == 0:
                 break
 
     security_keywords = [
@@ -223,13 +295,15 @@ def fetch_issues_api(owner: str, repo: str, labels: list[str],
         "[Bugs]", "compliance", "over-authoriz", "unauthenticated",
     ]
     for kw in security_keywords:
-        search_url = (f"{API_BASE}/search/issues"
-                      f"?q=repo:{owner}/{repo}+is:issue+{kw}"
-                      f"&per_page=100")
+        q = f"repo:{owner}/{repo}+is:issue+{kw}"
+        if since:
+            date_part = since[:10]
+            q += f"+created:>={date_part}"
+        search_url = f"{API_BASE}/search/issues?q={q}&per_page=100"
         search_data = api_request(search_url, token)
         if isinstance(search_data, dict):
             for item in search_data.get("items", []):
-                if "pull_request" not in item:
+                if "pull_request" not in item and is_after_since(item, since):
                     issues.append(item)
 
     page = 1
@@ -237,13 +311,17 @@ def fetch_issues_api(owner: str, repo: str, labels: list[str],
         url = (f"{API_BASE}/repos/{owner}/{repo}/issues"
                f"?state={state}&per_page=100&page={page}"
                f"&sort=created&direction=desc")
+        if since:
+            url += f"&since={since}"
         batch = api_request(url, token)
         if not isinstance(batch, list) or not batch:
             break
+        added = 0
         for item in batch:
-            if "pull_request" not in item:
+            if "pull_request" not in item and is_after_since(item, since):
                 issues.append(item)
-        if len(batch) < 100:
+                added += 1
+        if len(batch) < 100 or added == 0:
             break
         page += 1
 
@@ -319,7 +397,15 @@ def process_issue(issue: dict) -> dict:
 def main():
     parser = argparse.ArgumentParser(
         description="从GitHub仓库采集安全相关的Issue",
-        epilog="示例：python fetch_issues.py --owner free5gc --repo free5gc --labels security,bug"
+        epilog=(
+            "示例：\n"
+            "  # 全量采集\n"
+            "  python fetch_issues.py --owner free5gc --repo free5gc --labels security,bug\n"
+            "  # 仅采集最近 7 天（每周洞察）\n"
+            "  python fetch_issues.py --owner free5gc --repo free5gc --frequency weekly\n"
+            "  # 指定起始日期\n"
+            "  python fetch_issues.py --owner free5gc --repo free5gc --since 2024-01-01"
+        )
     )
     parser.add_argument("--owner", required=True, help="仓库拥有者")
     parser.add_argument("--repo", required=True, help="仓库名称")
@@ -357,9 +443,33 @@ def main():
         type=str,
         help="输出文件路径（默认输出到stdout）"
     )
+    parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help=(
+            "仅采集该日期之后创建的Issue（ISO 8601 格式，如 2024-01-01 或 "
+            "2024-01-01T00:00:00Z）。与 --frequency 互斥，优先级更高。"
+        )
+    )
+    parser.add_argument(
+        "--frequency",
+        choices=["daily", "weekly", "monthly"],
+        default=None,
+        help=(
+            "洞察频次：daily（过去1天）、weekly（过去7天）、monthly（过去30天）。"
+            "自动计算 since 时间，防止重复采集历史数据。"
+        )
+    )
 
     args = parser.parse_args()
     labels = [l.strip() for l in args.labels.split(",") if l.strip()]
+
+    since = parse_since(args.since, args.frequency)
+    if since:
+        print(f"时间过滤：仅采集 {since} 之后创建的Issue", file=sys.stderr)
+    else:
+        print("时间过滤：未设置，全量采集", file=sys.stderr)
 
     print(f"正在采集 {args.owner}/{args.repo} 的安全Issue...", file=sys.stderr)
 
@@ -367,12 +477,12 @@ def main():
     if use_cli:
         print("使用 gh CLI 模式", file=sys.stderr)
         raw_issues = fetch_issues_gh_cli(
-            args.owner, args.repo, labels, args.state, args.limit
+            args.owner, args.repo, labels, args.state, args.limit, since
         )
     else:
         print("使用 REST API 模式", file=sys.stderr)
         raw_issues = fetch_issues_api(
-            args.owner, args.repo, labels, args.state, args.limit, args.token
+            args.owner, args.repo, labels, args.state, args.limit, args.token, since
         )
 
     processed = [process_issue(issue) for issue in raw_issues]
@@ -384,6 +494,8 @@ def main():
 
     result = {
         "repository": f"{args.owner}/{args.repo}",
+        "fetched_since": since,
+        "frequency": args.frequency,
         "total_issues": len(processed),
         "security_issues": sum(1 for i in processed if i["is_security_related"]),
         "issues": processed,

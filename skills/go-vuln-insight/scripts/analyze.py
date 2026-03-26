@@ -68,6 +68,24 @@ def main():
         default=True,
         help="仅采集安全相关Issue（默认开启）"
     )
+    parser.add_argument(
+        "--frequency",
+        choices=["daily", "weekly", "monthly"],
+        default=None,
+        help=(
+            "洞察频次：daily（过去1天）、weekly（过去7天）、monthly（过去30天）。"
+            "自动限制采集时间范围，防止重复采集历史数据。"
+        )
+    )
+    parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help=(
+            "仅采集该日期之后创建的Issue（ISO 8601，如 2024-01-01）。"
+            "与 --frequency 互斥，优先级更高。"
+        )
+    )
 
     args = parser.parse_args()
 
@@ -76,6 +94,12 @@ def main():
 
     print("=" * 60, file=sys.stderr)
     print("Go漏洞分析流水线启动", file=sys.stderr)
+    if args.frequency:
+        print(f"洞察频次：{args.frequency}", file=sys.stderr)
+    elif args.since:
+        print(f"采集起始时间：{args.since}", file=sys.stderr)
+    else:
+        print("采集模式：全量（未设置时间过滤）", file=sys.stderr)
     print("=" * 60, file=sys.stderr)
 
     print(f"\n[1/3] 解析项目列表: {args.markdown_file}", file=sys.stderr)
@@ -113,6 +137,10 @@ def main():
         ]
         if args.security_only:
             issue_args.append("--security-only")
+        if args.since:
+            issue_args.extend(["--since", args.since])
+        elif args.frequency:
+            issue_args.extend(["--frequency", args.frequency])
 
         run_script("fetch_issues.py", issue_args)
 
@@ -164,6 +192,8 @@ def main():
 
     summary = {
         "total_projects": len(projects),
+        "frequency": args.frequency,
+        "since": args.since,
         "projects": all_results,
     }
     summary_path = output_dir / "summary.json"

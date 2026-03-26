@@ -40,16 +40,37 @@ Markdown文件格式示例：
 对每个项目，使用脚本采集安全相关的Issue：
 
 ```bash
+# 全量采集（默认，不限制时间范围）
 python scripts/fetch_issues.py --owner <owner> --repo <repo> --labels security,bug,vulnerability --state all
+
+# 按频次采集（推荐用于周期性洞察，防止重复采集历史数据）
+python scripts/fetch_issues.py --owner <owner> --repo <repo> --frequency weekly
+
+# 指定起始日期采集
+python scripts/fetch_issues.py --owner <owner> --repo <repo> --since 2024-01-01
 ```
 
 脚本功能：
 - 自动搜索带有安全相关标签的Issue
 - 提取Issue中的CVE编号
 - 获取关联的Pull Request信息
-- 输出JSON格式的漏洞数据
+- 支持按时间范围过滤，避免重复采集（`--since` / `--frequency`）
+- 输出JSON格式的漏洞数据，结果中包含 `fetched_since` 和 `frequency` 字段
 
 **重要**：如果 `gh` CLI 可用且已认证，脚本会优先使用它（速度更快、配额更高）。否则回退到公开API。
+
+#### 时间过滤参数说明
+
+| 参数 | 说明 | 示例 |
+|------|------|------|
+| `--frequency daily` | 仅采集过去 **1 天**内创建的Issue | 每日洞察任务 |
+| `--frequency weekly` | 仅采集过去 **7 天**内创建的Issue | 每周洞察任务 |
+| `--frequency monthly` | 仅采集过去 **30 天**内创建的Issue | 每月洞察任务 |
+| `--since YYYY-MM-DD` | 仅采集指定日期之后创建的Issue | 自定义时间范围 |
+
+- `--since` 和 `--frequency` 互斥，若同时提供则 `--since` 优先。
+- 不设置任何时间参数时，脚本执行全量采集（历史行为）。
+- 时间过滤同时应用于 GitHub REST API 的 `since=` 参数和搜索查询的 `created:>=DATE` 限定符。
 
 ### 第三步：获取修复代码差异
 
@@ -267,14 +288,24 @@ python scripts/analyze.py --help
 使用端到端分析脚本自动完成数据采集：
 
 ```bash
+# 全量采集
 python scripts/analyze.py examples/projects.md --output-dir ./analysis_data
+
+# 每周洞察（仅采集过去 7 天的新Issue，适合定期运行）
+python scripts/analyze.py examples/projects.md --output-dir ./analysis_data --frequency weekly
+
+# 每月洞察
+python scripts/analyze.py examples/projects.md --output-dir ./analysis_data --frequency monthly
+
+# 指定起始日期
+python scripts/analyze.py examples/projects.md --output-dir ./analysis_data --since 2024-01-01
 ```
 
 该脚本会自动：
 1. 解析Markdown中的项目列表
-2. 对每个项目采集安全Issue
+2. 对每个项目采集安全Issue（根据 `--frequency` 或 `--since` 限定时间范围）
 3. 对关联PR获取代码diff
-4. 将结构化数据输出到指定目录
+4. 将结构化数据输出到指定目录，`summary.json` 中记录 `frequency` 和 `since` 字段
 
 采集完成后，Claude基于输出的JSON数据进行深度分析和报告生成。
 
@@ -284,8 +315,14 @@ python scripts/analyze.py examples/projects.md --output-dir ./analysis_data
 # 1. 解析项目列表
 python scripts/parse_projects.py examples/projects.md
 
-# 2. 采集漏洞信息
+# 2. 采集漏洞信息（全量）
 python scripts/fetch_issues.py --owner free5gc --repo free5gc --labels "" --state all --security-only
+
+# 2b. 仅采集最近 7 天的新Issue（每周洞察）
+python scripts/fetch_issues.py --owner free5gc --repo free5gc --labels "" --state all --security-only --frequency weekly
+
+# 2c. 指定起始日期
+python scripts/fetch_issues.py --owner free5gc --repo free5gc --labels "" --state all --security-only --since 2024-01-01
 
 # 3. 获取修复PR的代码差异
 python scripts/fetch_pr_diff.py --owner free5gc --repo nas --pr 43
